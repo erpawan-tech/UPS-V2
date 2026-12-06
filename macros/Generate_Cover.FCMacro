@@ -1,0 +1,268 @@
+# -*- coding: utf-8 -*-
+"""UPS V2 open-frame cover: builds, checks, exports and takes screenshots."""
+import os
+import sys
+import runpy
+
+import FreeCAD as App
+import Part
+import Mesh
+import MeshPart
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROJECT = os.path.dirname(HERE)
+SCRIPTS = os.path.join(PROJECT, "scripts")
+P = runpy.run_path(os.path.join(SCRIPTS, "enclosure_parameters.py"))["P"]
+B = runpy.run_path(os.path.join(SCRIPTS, "board_data.py"))
+V = App.Vector
+MODEL = runpy.run_path(os.path.join(SCRIPTS, "pcb_model.py"))
+PCB_STEP = os.path.join(PROJECT, "reference", "UPS_V2_PCB.step")
+T = P["pcb_thickness"]
+GAP = P["cover_gap"]
+Z_BOT = -GAP - P["bottom_thickness"]       # outer face of the bottom plate
+Z_TOP = T + P["pillar_height"]             # underside of the top plate
+
+
+def outline():
+    """Board outline as a face at Z=0, built from the KiCad Edge.Cuts items."""
+    edges, seen = [], []
+
+    def snap(x, y):
+        """KiCad end points can differ by a few microns: merge close ones."""
+        v = V(x, y, 0)
+        for s in seen:
+            if (s - v).Length < 0.05:
+                return s
+        seen.append(v)
+        return v
+
+    for item in B["EDGE"]:
+        if item[0] == "line":
+            edges.append(Part.LineSegment(snap(*item[1]), snap(*item[2])).toShape())
+        else:
+            edges.append(Part.Arc(snap(*item[1]), V(item[2][0], item[2][1], 0),
+                                  snap(*item[3])).toShape())
+    wire = Part.Wire(Part.sortEdges(edges)[0])
+    if not wire.isClosed():
+        raise RuntimeError("Board outline is not closed")
+    return Part.Face(wire)
+
+
+FACE = outline()
+
+
+def slab(z, height):
+    s = FACE.extrude(V(0, 0, height))
+    s.translate(V(0, 0, z))
+    return s
+
+
+def cyl(x, y, z, dia, height):
+    return Part.makeCylinder(dia / 2.0, height, V(x, y, z))
+
+
+def box(x0, y0, x1, y1, z, height):
+    return Part.makeBox(x1 - x0, y1 - y0, height, V(x0, y0, z))
+
+
+def countersink(x, y, z, up):
+    """90 degree countersink with its wide end on the face at z."""
+    d0, d1 = P["csk_dia"], P["screw_hole_dia"]
+    return Part.makeCone(d0 / 2.0, d1 / 2.0, (d0 - d1) / 2.0, V(x, y, z), V(0, 0, 1 if up else -1))
+
+
+def header_window(z, height):
+    """Opening for the 8-pin header, run out through the right-hand edge."""
+    c = P["header_clearance"]
+    for ref, side, name, x0, y0, x1, y1 in B["PARTS"]:
+        if side == "F" and "PHD" in name:
+            return box(x0 - c, y0 - c, FACE.BoundBox.XMax + 1, y1 + c, z, height)
+    raise RuntimeError("Header J3 not found in board data")
+
+
+def bottom_plate():
+    t = P["bottom_thickness"]
+    s = slab(Z_BOT, t)
+    cuts = [header_window(Z_BOT - 1, t + 2)]
+    for _, x, y in B["HOLES"]:
+        cuts += [cyl(x, y, Z_BOT - 1, P["screw_hole_dia"], t + 2), countersink(x, y, Z_BOT, True)]
+    for x, y in B["LEDS"]:
+        cuts.append(cyl(x, y, Z_BOT - 1, P["led_hole_dia"], t + 2))
+    w, length = P["vent_width"], P["vent_length"]
+    for i in range(P["vent_count"]):
+        x = P["vent_centre_x"] + (i - (P["vent_count"] - 1) / 2.0) * P["vent_pitch"]
+        y = P["vent_centre_y"]
+        slot = box(x - w / 2, y - length / 2, x + w / 2, y + length / 2, Z_BOT - 1, t + 2)
+        for end in (-1, 1):
+            slot = slot.fuse(cyl(x, y + end * length / 2, Z_BOT - 1, w, t + 2))
+        cuts.append(slot)
+    return s.cut(Part.makeCompound(cuts)).removeSplitter()
+
+
+def frame():
+    s = slab(-GAP, GAP)
+    inner = FACE.makeOffset2D(-P["frame_rim"]).extrude(V(0, 0, GAP + 2))
+    inner.translate(V(0, 0, -GAP - 1))
+    s = s.cut(inner)
+    outer = slab(-GAP, GAP)
+    for _, x, y in B["HOLES"]:
+        s = s.fuse(cyl(x, y, -GAP, P["boss_dia"], GAP).common(outer))
+    cuts = [header_window(-GAP - 1, GAP + 2)]
+    cuts += [cyl(x, y, -GAP - 1, P["screw_hole_dia"], GAP + 2) for _, x, y in B["HOLES"]]
+    bb, h, length = FACE.BoundBox, P["side_slot_height"], P["side_slot_length"]
+    for x in P["side_slot_x"]:
+        for y0 in (bb.YMin - 1, bb.YMax - P["frame_rim"] - 1):
+            cuts.append(box(x - length / 2, y0, x + length / 2, y0 + P["frame_rim"] + 2,
+                            -(GAP + h) / 2, h))
+    return s.cut(Part.makeCompound(cuts)).removeSplitter()
+
+
+def top_plate():
+    t = P["top_thickness"]
+    s = slab(Z_TOP, t)
+    cuts = []
+    for _, x, y in B["HOLES"]:
+        cuts += [cyl(x, y, Z_TOP - 1, P["screw_hole_dia"], t + 2),
+                 countersink(x, y, Z_TOP + t, False)]
+    x, y = B["SWITCH"]
+    cuts.append(cyl(x, y, Z_TOP - 1, P["button_hole_dia"], t + 2))
+    return s.cut(Part.makeCompound(cuts)).removeSplitter()
+
+
+def pillar(x, y):
+    r = P["pillar_flats"] / 3 ** 0.5       # circumradius of the hexagon
+    pts = [V(x, y, T) + App.Rotation(V(0, 0, 1), 60 * i).multVec(V(r, 0, 0)) for i in range(7)]
+    body = Part.Face(Part.makePolygon(pts)).extrude(V(0, 0, P["pillar_height"]))
+    return body.cut(cyl(x, y, T - 1, P["thread_hole_dia"], P["pillar_height"] + 2))
+
+
+def electronics():
+    """Reference bodies: (name, shape). Not exported."""
+    pcb = slab(0, T)
+    for _, x, y in B["HOLES"]:
+        pcb = pcb.cut(cyl(x, y, -1, 2.2, T + 2))
+    items = [("PCB", pcb)]
+    holder = None
+    for ref, side, name, x0, y0, x1, y1 in B["PARTS"]:
+        if side == "F":
+            h = (P["height_inductor"] if name.startswith("L_") else
+                 P["height_header"] if "PHD" in name else P["height_other_smd"])
+            items.append((ref, box(x0, y0, x1, y1, -h, h)))
+        else:
+            h = (21.5 if name.startswith("BAT") else 11.0 if "Barrel" in name else
+                 4.3 if name.startswith("SW_") else 6.0)
+            items.append((ref + "_B", box(x0, y0, x1, y1, T, h)))
+    for i, (ref, x, y, d) in enumerate(B["PINS"]):
+        # leads come out on the side opposite their part
+        part_side = "F" if (ref == "J3" and x > 0) else "B"
+        z = -P["pin_protrusion"] if part_side == "B" else T
+        items.append(("pin_%s_%d" % (ref, i), cyl(x, y, z, d, P["pin_protrusion"])))
+    return items
+
+
+def actual_electronics():
+    """The KiCad PCB model plus stand-ins. Falls back to boxes without it."""
+    if not os.path.exists(PCB_STEP):
+        App.Console.PrintWarning("reference/UPS_V2_PCB.step missing: using boxes\n")
+        return electronics()
+    return MODEL["solids"](PCB_STEP) + [(n, s) for n, s, _ in MODEL["stand_ins"](B, P)]
+
+
+def validate(parts, elec):
+    results = []
+    for name, s in parts.items():
+        results.append(("%s is one valid solid" % name, s.isValid() and len(s.Solids) == 1,
+                        "%d solid(s), %.0f mm^3" % (len(s.Solids), s.Volume)))
+        hits = []
+        for ref, e in elec:
+            if name.startswith("Pillar") and ref == "PCB":
+                continue
+            v = s.common(e).Volume
+            if v > 0.01:
+                hits.append("%s %.2f mm^3" % (ref, v))
+        results.append(("%s clear of board and parts" % name, not hits, ", ".join(hits) or "no overlap"))
+    lowest = min(e.BoundBox.ZMin for r, e in elec if r != "PCB")
+    results.append(("Gap below lowest part or lead", GAP + lowest >= 1.0,
+                    "%.2f mm" % (GAP + lowest)))
+    top = max(e.BoundBox.ZMax for r, e in elec)
+    results.append(("Gap between battery-side parts and top plate", Z_TOP - top >= 2.0,
+                    "%.2f mm" % (Z_TOP - top)))
+    engage = P["screw_length_bottom"] - (P["bottom_thickness"] + GAP + T)
+    results.append(("Bottom screw reaches into pillar", 2.5 <= engage <= 8.0,
+                    "M2 x %.0f gives %.1f mm of thread" % (P["screw_length_bottom"], engage)))
+    return results
+
+
+def weld(mesh):
+    """Merge points closer than 0.001 mm and drop the empty triangles left over."""
+    pts, faces = mesh.Topology
+    key = [(round(p.x, 3), round(p.y, 3), round(p.z, 3)) for p in pts]
+    tris = [[V(*key[i]) for i in f] for f in faces if len({key[i] for i in f}) == 3]
+    return Mesh.Mesh(tris)
+
+
+def main():
+    parts = {"Bottom_Plate": bottom_plate(), "Spacer_Frame": frame(), "Top_Plate": top_plate()}
+    for ref, x, y in B["HOLES"]:
+        parts["Pillar_" + ref] = pillar(x, y)
+    elec = actual_electronics()
+    results = validate(parts, elec)
+
+    out = os.path.join(PROJECT, "output")
+    os.makedirs(out, exist_ok=True)
+    name = "UPS_V2_Cover"
+    if name in App.listDocuments():
+        App.closeDocument(name)
+    doc = App.newDocument(name)
+    for n, s in parts.items():
+        doc.addObject("Part::Feature", n).Shape = s
+    colours = {}
+    if os.path.exists(PCB_STEP):
+        MODEL["insert"](doc, PCB_STEP)
+        for n, s, col in MODEL["stand_ins"](B, P):
+            doc.addObject("Part::Feature", "StandIn_" + n).Shape = s
+            colours["StandIn_" + n] = col
+    else:
+        ref = doc.addObject("Part::Feature", "PCB_Reference")
+        ref.Shape = Part.makeCompound([e for _, e in elec])
+    doc.recompute()
+    doc.saveAs(os.path.join(out, name + ".FCStd"))
+
+    Part.makeCompound(list(parts.values())).exportStep(os.path.join(out, "Complete_Assembly.step"))
+    pillar_one = parts["Pillar_H1"]
+    for n in ("Bottom_Plate", "Spacer_Frame", "Top_Plate", "Pillar"):
+        s = (pillar_one if n == "Pillar" else parts[n]).copy()
+        s.exportStep(os.path.join(out, n + ".step"))
+        if n == "Top_Plate":               # countersinks up to the bed side down
+            s.rotate(V(0, 0, 0), V(1, 0, 0), 180)
+        bb = s.BoundBox
+        s.translate(V(-bb.Center.x, -bb.Center.y, -bb.ZMin))
+        path = os.path.join(out, n + ".stl")
+        mesh = MeshPart.meshFromShape(Shape=s, LinearDeflection=0.03, AngularDeflection=0.2)
+        mesh = weld(mesh)
+        mesh.write(path)
+        m = Mesh.Mesh(path)
+        results.append(("Watertight mesh %s.stl" % n, m.isSolid() and not m.hasNonManifolds(),
+                        "%d facets" % m.CountFacets))
+
+    rep = ["# Validation report", "",
+           "**%d of %d checks passed.**" % (sum(r[1] for r in results), len(results)), "",
+           "Checked against the KiCad PCB model; five stand-in parts have assumed heights.", "",
+           "| Result | Check | Detail |", "|---|---|---|"]
+    rep += ["| %s | %s | %s |" % ("PASS" if ok else "**FAIL**", n, d) for n, ok, d in results]
+    with open(os.path.join(out, "Validation_Report.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(rep) + "\n")
+    for n, ok, d in results:
+        App.Console.PrintMessage("%s  %s  %s\n" % ("PASS" if ok else "FAIL", n, d))
+
+    if App.GuiUp:
+        views = runpy.run_path(os.path.join(SCRIPTS, "render_views.py"))
+        views["render_all"](parts, MODEL, B, P, PCB_STEP, os.path.join(PROJECT, "screenshots"))
+        views["setup_view"](doc, colours)
+        doc.save()
+
+
+main()
+if App.GuiUp and os.environ.get("ENCLOSURE_AUTOCLOSE"):
+    sys.stdout.flush()
+    os._exit(0)

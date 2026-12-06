@@ -1,0 +1,9 @@
+# PCB source files, reference only - not published
+*.zip
+*.kicad_*
+*.gbr
+*.gbrjob
+*.drl
+*.FCBak
+__pycache__/
+reference/
