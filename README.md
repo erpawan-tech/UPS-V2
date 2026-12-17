@@ -50,3 +50,7 @@ Edit `scripts/enclosure_parameters.py`, then run `macros/Generate_Cover.FCMacro`
 | Battery holder height | 21.5 mm |
 
 The mating plug and wires of the 8-pin header are not modelled. Bottom screws reach only 2.9 mm into the pillars.
+
+## License
+
+[MIT](LICENSE) (c) 2026 Pawan Singh.
